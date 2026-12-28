@@ -21,10 +21,14 @@ Anything in requests/ that is not a valid request is moved to <ROOT>/rejected/.
 import errno, json, os, re, shutil, subprocess, sys, time
 from datetime import datetime, timezone
 
-ALLOWED_ROOT = os.environ.get("KR_ALLOWED_ROOT",
-                              os.path.expanduser("~/thermofiles/teaching"))
+ALLOWED_ROOT = os.environ.get("KR_ALLOWED_ROOT", os.path.expanduser("~/thermofiles"))
 ROOT = os.environ.get("KR_ROOT",
                       os.path.expanduser("~/thermofiles/teaching/_keynote_render"))
+# Folders of originals the service never WRITES into (colon-separated). Decks there may still
+# be read (rendered, used as templates); output .key files may not land there.
+PROTECTED = tuple(p for p in os.environ.get("KR_PROTECTED", ":".join([
+    os.path.expanduser("~/thermofiles/teaching/pastslides"),
+    os.path.expanduser("~/thermofiles/0-claudesci")])).split(":") if p)
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXPORT_CMD = json.loads(os.environ["KR_EXPORT_CMD"]) if "KR_EXPORT_CMD" in os.environ else [
     "/usr/bin/osascript", os.path.join(HERE, "export_slides.applescript")]
@@ -146,6 +150,8 @@ def parse_request(path):
             raise ValueError("duplicate needs an absolute .key 'output' path")
         if not within(out, ALLOWED_ROOT) or within(out, ROOT):
             raise ValueError("output must be under %s and outside the render folder" % ALLOWED_ROOT)
+        if any(within(out, p) for p in PROTECTED):
+            raise ValueError("output may not be written into a protected folder: %s" % out)
         if os.path.exists(out):
             raise ValueError("output already exists: %s" % out)
     return job, os.path.realpath(inp), fmt, timeout, stages, action, spec, out
@@ -169,6 +175,7 @@ OP_FIELDS = {"dupslide": ("slide", "count"),
              "dupitem": ("slide", "index", "to_slide"),
              "delitem": ("slide", "index"),
              "copyslide": ("deck", "slide"),
+             "line": ("slide", "x1", "y1", "x2", "y2"),
              }
 
 

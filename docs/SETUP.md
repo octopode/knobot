@@ -5,35 +5,35 @@ macOS 15.7.7). Where a claim is a guess, it says so. Change these with evidence.
 
 ## Configuration
 
-Nothing is hardcoded to one machine; every path has an environment variable with a
-default. Export any of these before running `service/install.sh`:
+Every path has an environment variable with a default. Service side (export before
+`service/install.sh`):
 
 | variable | default | meaning |
 |---|---|---|
-| `DECK_ROOT` | `$HOME/thermofiles/teaching` | the ONLY tree the service reads decks from or writes results to; a request naming anything outside it is rejected |
-| `KR_ROOT` | `$DECK_ROOT/_keynote_render` | the queue folder the agent drops requests in; must be inside `DECK_ROOT` so the agent can write to it |
-| `KR_PYTHON` | `$HOME/.claude-science/conda/envs/keynote/bin/python3.12` | a NON-Apple python 3.10+ (Apple's `/usr/bin/python3` is denied access to non-boot volumes under launchd, which breaks every render) |
+| `DECK_ROOT` | `$HOME/thermofiles` | the ONLY tree the service reads decks/images from or writes decks to |
+| `KR_ROOT` | `$HOME/thermofiles/teaching/_keynote_render` | queue folder (requests, renders, status, render.log); inside `DECK_ROOT` |
+| `KR_PROTECTED` | `$HOME/thermofiles/teaching/pastslides:$HOME/thermofiles/0-claudesci` | folders an output deck may never be written into |
+| `KR_PYTHON` | `$HOME/thermofiles/keynote-kit/env/bin/python3.12` | a NON-Apple python 3.10+ (Apple's `/usr/bin/python3` is denied access to non-boot volumes under launchd) |
 
-`install.sh` renders `service/local.keynote-render.plist.in` with those values and writes
-the result to `~/Library/LaunchAgents/local.keynote-render.plist`, passing `KR_ALLOWED_ROOT`
-and `KR_ROOT` to the handler through the agent's `EnvironmentVariables`. Install the
-template directly and launchd will try to execute `@@PYTHON@@`.
+`install.sh` renders `service/local.keynote-render.plist.in` with those values into
+`~/Library/LaunchAgents/local.keynote-render.plist`, passing `KR_ALLOWED_ROOT`, `KR_ROOT` and
+`KR_PROTECTED` to the handler through `EnvironmentVariables`.
 
-The skill side reads `KN_DECK_ROOT`, `KN_WORK_DIR`, `KN_RENDER_ROOT`, `KN_PROTECTED_DIRS`
-and `KN_BIN`, with the same defaults, through the accessor functions `kn_deck_root()`,
-`kn_work_dir()`, `kn_render_root()`, `kn_protected_dirs()` and `kn_bin()`. They are
-functions rather than module constants on purpose: a published Claude Science skill's
-kernel passes a structural gate that permits only imports, function definitions and
-assignment of LITERAL constants at module level, so `os.environ.get(...)` at import time
-is rejected ("Assign at module top level — sidecars may only define functions, import,
-and assign literal constants to plain names"). Keep the two `KN_DEFAULT_*` literals as
-literals. Point `KN_PROTECTED_DIRS` (colon-separated) at every
-folder of originals that must never be written to.
+Skill side (`skill/kernel.py`, also used by the connector): `KN_DECK_ROOT`
+(`~/thermofiles/teaching`), `KN_WORK_DIR` (`$KN_DECK_ROOT/_keynote_work`), `KN_RENDER_ROOT`
+(`$KN_DECK_ROOT/_keynote_render`), `KN_ALLOWED_ROOT` (`~/thermofiles`), `KN_PROTECTED_DIRS`
+(colon-separated), `KN_BIN` (`~/thermofiles/keynote-kit/env/bin`), `KN_SKILL_DIR`. They are read
+through accessor functions (`kn_deck_root()`, ...) at call time.
+
+Open-Science specifics: the notebook kernels run in a sandbox with a remapped HOME and no access
+to the skill folder or `~/thermofiles` without folder grants, so the helpers are served by the
+`keynote-kit` stdio connector (`skill/connector/kn_server.py`), which Open-Science launches as
+the user. Connector calls are cut off at 60 s, so long tools return a job id for `job_wait`.
 
 ## Architecture
 
 ```
-Claude Science sandbox                 │  the user's Mac (outside the sandbox)
+agent / keynote-kit connector          │  LaunchAgent on the same Mac
 ───────────────────────────────────────┼──────────────────────────────────────────
 kn_replace / kn_index  (keynote-parser)│
    edits .key files directly           │
@@ -65,8 +65,10 @@ input must be a `.key` under the allowed root, job id and format are whitelisted
 2. **Never run the handler under an Apple platform binary.** `/usr/bin/python3` under
    launchd is denied access to the `thermofiles` volume (`PermissionError` on
    `os.listdir`). The plist runs the conda env's `python3.12`; `install.sh` checks it.
-3. **Full Disk Access on that interpreter**, or macOS prompts once per render — the
-   grant does not persist for an unsigned binary. Trade-off: anything run through that
+3. **macOS permission prompts.** A new interpreter triggers prompts (files on the volume,
+   Keynote's container, controlling Keynote); requests sit unclaimed until the user clicks
+   Allow. Under Claude Science the container prompt recurred on every render because the grant
+   did not persist for an unsigned binary; Full Disk Access on the interpreter stops that. Trade-off: anything run through that
    interpreter gains full file access, including the skill's own helpers, which shell
    out to it. A dedicated env limits the blast radius. The alternative is one click per
    render, which works fine for batched work.
@@ -123,9 +125,9 @@ holds permissions a launchd job may not:
 
 ```bash
 launchctl bootout gui/$(id -u)/local.keynote-render      # stop it stealing the job
-/path/to/envs/keynote/bin/python3.12 \
+~/thermofiles/keynote-kit/env/bin/python3.12 \
   "$HOME/Library/Application Support/keynote-render/render_queue.py"
-bash ~/thermofiles/teaching/_keynote_render/setup/install.sh   # restore
+~/thermofiles/keynote-kit/service/install.sh                  # restore
 ```
 
 Check a deck opens at all: `osascript -e 'tell application "Keynote" to open POSIX file "/abs/path.key"'`

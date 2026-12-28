@@ -1,347 +1,256 @@
 ---
-name: keynote-files
-description: "Edit and visually check Apple Keynote (.key) decks from Claude Science without controlling the Keynote app: index slides, find/replace text, unpack/repack structure with keynote-parser, then render through the user's keynote-render LaunchAgent and inspect the slide images for overflow and collisions. Use for any task that reads, edits, or reviews a .key file; for building a brand-new deck from scratch use python-pptx instead. Do NOT try osascript/AppleScript/JXA or a Keynote MCP connector: Apple Events are blocked in this sandbox."
+name: keynote
+displayName: Keynote decks
+description: "Read, edit, build and visually check Apple Keynote (.key) decks: index slides, find/replace text, per-slide text and geometry, delete/reorder/duplicate/merge slides, add text boxes, images and lines, render slides to PNG/PDF through the user's keynote-render service and inspect them. Also builds talk/seminar decks from pipeline figures (vector PDFs) onto templates from the user's own decks, with every label and explanatory text as an editable Keynote element, so the deck rebuilds when the figures change. Use for ANY task involving a .key file, Keynote, slides, a slide deck, a talk, lecture or seminar presentation, or slide figures. For a brand-new deck with no Keynote template, python-pptx is the fallback."
+metadata:
+  ported_from: "Claude Science skill keynote-files v1.1 (knobot, 2026-10-27), ported to Open-Science 2026-12-27"
 ---
 
-# keynote-files
+# Keynote decks
 
-Work on Keynote decks as FILES. The sandbox cannot drive Keynote (Apple Events,
-local MCP connectors and localhost are all blocked), so never try osascript, JXA
-or a Keynote connector. Rendering goes through a queue that the user's own
-LaunchAgent serves outside the sandbox.
+Work on decks as FILES, with Keynote doing only what needs Keynote (duplicating slides, adding
+items, exporting images) through the user's **keynote-render** service: a LaunchAgent that watches
+a request folder, works on a clone of the deck inside Keynote's own container and writes results
+back. Never drive Keynote yourself with osascript/JXA: the service is the tested path, it never
+opens an original, and it reports a blocking dialog instead of hanging.
 
-Status: v1.1. Validated end to end 2026-10-16 on Keynote 12.2.1 with a real 65-slide,
-158 MB deck: `kn_replace` round-trips and reopens cleanly; rendering produced correct
-1920x1080 PNGs on nine consecutive runs (65 slides in ~28 s); build-stage export matched
-its predicted image count exactly (78 images for 65 slides, 11 built); delete+reorder and
-duplicate were each verified by rendering the result.
+## Setup in Open-Science: the `keynote-kit` connector
+
+The notebook's Python/R kernels are sandboxed (remapped HOME, no access to this skill's folder or
+to `~/thermofiles` without grants), so all helpers run in the **`keynote-kit` connector**, outside
+the sandbox. Call it from the JS control REPL (`repl_execute`). Define this once per session:
+
+```js
+globalThis.kk = async (tool, args = {}) => {
+  let r = await host.mcp('keynote-kit', tool, args); const t0 = Date.now();
+  while (r && r.status === 'running' && r.job_id && Date.now() - t0 < 25 * 60e3)
+    r = await host.mcp('keynote-kit', 'job_wait', { job_id: r.job_id, timeout_seconds: 40 });
+  return r && r.job_id && r.status === 'done' ? r.result : r;
+};
+const WS = process.cwd();                       // this session's workspace (absolute)
+```
+
+Long tools (render, deck_ops, duplicate/add_*, slide_ops, merge, build) are jobs; `kk` waits them
+out. Failures throw `connector_tool_error` with a JSON `detail`. Start with `await kk('status')`:
+it reports the env, paths and the render service (a request pending > 60 s = a macOS permission
+prompt or Keynote dialog on the user's screen: ask the user to deal with it). If the connector is
+missing, it is `~/.open-science/skills/personal/keynote/connector/kn_server.py` run by
+`~/thermofiles/keynote-kit/env/bin/python3.12`.
+
+All paths are ABSOLUTE (`~` is expanded by the connector, as the real user). Every editing tool
+takes `src` and an optional `dst` (default: a fresh file in `teaching/_keynote_work/`) and returns
+`{dst, ...}`; chain on `dst`.
+
+| what | where |
+|---|---|
+| keynote-parser env (`KN_BIN`) | `~/thermofiles/keynote-kit/env` (rebuild from `~/thermofiles/keynote-kit/environment.yml`) |
+| render service source + installer | `~/thermofiles/keynote-kit/service/` (`install.sh`; the user runs it) |
+| deck root | `~/thermofiles/teaching`: the user's decks; `_keynote_work/` scratch; `_keynote_render/` queue, renders, `render.log` |
+| service scope | `~/thermofiles`: decks, images and outputs must be under it |
+| protected | `~/thermofiles/teaching/pastslides`, `~/thermofiles/0-claudesci`: never written |
+| connector log / jobs | `~/thermofiles/keynote-kit/logs/`, `~/thermofiles/keynote-kit/jobs/` |
+
+Nothing lives on the internal SSD and nothing depends on `~/.claude-science`.
+
+**Looking at renders.** `host.viewImage({path})` takes paths relative to the workspace, so pass
+`to_workspace: WS + '/keynote_renders'` to `render` (or use `to_workspace`), then
+`await host.viewImage({path: 'keynote_renders/<file>'})` (crop to zoom). Use the paths the tool
+RETURNS (`workspace_copies`, `paths`): copied renders are renamed `<job>_slide-NNN.png` so renders
+of different decks never collide. `contact_sheet: true` adds an overview grid for a whole-deck
+pass. (`process.cwd()` in the REPL is the notebook's `data` folder; `host.viewImage` resolves
+relative paths from there.)
+
+**Delivering.** Copy the final deck into the workspace (`kk('to_workspace', {paths: [dst],
+dest_dir: WS + '/deck'})`) and publish it with `write_artifact_file({filename, mimeType:
+'application/zip', source: {kind: 'localPath', path}})` (a .key is a zip); contact sheets and
+renders as `image/png`. In a project repo the deck also goes to the repo path its spec names;
+commit there when the project's instructions say so.
 
 ## Hard rules
 
-1. **Never modify an original deck.** Every edit writes a NEW file, by default in
-   `KN_WORK_DIR` (`teaching/_keynote_work/`). `teaching/pastslides/` is protected.
-   `kn_replace` enforces this; keep the same discipline for unpack/pack edits.
-2. **Trusted decks only, and preflight first.** keynote-parser loads `*.iwa.yaml`
-   members with an unsafe YAML loader (upstream issue #90 = code execution).
-   `kn_preflight(deck)` refuses any deck with YAML members; every helper calls it.
-   Never pass `--replacements` a YAML file; the helpers use JSON.
-3. **Never trust a deck's embedded previews** (`preview*.jpg`, Data thumbnails).
-   They are written by Keynote on save and are stale after any edit. Render.
-4. **Do not `rm` in granted folders.** Leave old work files for the user; the
-   render handler prunes its own outputs (keeps the newest 40 jobs).
-5. **Verify every structural edit by RENDERING it.** `kn_index` reads the file; only a
-   render shows what Keynote draws, and the two can disagree (see the workflow note on
-   clipped text).
+1. **Never modify an original deck.** Every tool writes a NEW file (default `teaching/_keynote_work/`)
+   and refuses to overwrite or to write into a protected folder.
+2. **Trusted decks only; preflight first.** keynote-parser loads `*.iwa.yaml` members with an unsafe
+   YAML loader (upstream issue #90 = code execution). Every tool preflights the deck and refuses
+   decks with YAML members.
+3. **Never trust a deck's embedded previews** (`preview*.jpg`, Data thumbnails): stale after any edit. Render.
+4. **Do not `rm` in the user's folders.** Leave old work files; the service prunes its own renders
+   (newest 40 jobs).
+5. **Verify every structural edit by RENDERING it and looking.** `index` reads the file; only a
+   render shows what Keynote draws, and the two can disagree.
 
-## Configuration
+## Composing slides (the user's standing rules)
 
-Paths come from environment variables with defaults for the layout in `docs/SETUP.md`:
-`KN_DECK_ROOT` (default `~/thermofiles/teaching`) with `KN_WORK_DIR`, `KN_RENDER_ROOT`
-and `KN_PROTECTED_DIRS` derived from it, plus `KN_BIN` for the conda env holding
-keynote-parser. The service side takes `DECK_ROOT`, `KR_ROOT` and `KR_PYTHON` at install
-time. Nothing is hardcoded to one machine.
+These are defaults for every deck built or restyled for this user, from their seminar work
+(a seminar deck built from pipeline figures, Dec 2026). Follow them unless the user says otherwise for a deck.
 
-## Environment
+1. **Everything on a slide must be manually editable in Keynote.** All explanatory text, callouts,
+   record-holder/region labels and leader lines are separate Keynote elements (text boxes, lines),
+   never baked into a figure image. Only axis labels, tick labels and legends stay in the figure.
+   If a leader line cannot be a Keynote line, leave it out.
+2. **One big title per slide, no subtitles.** Minimise on-slide text to the essentials; legends only.
+   Explanations, caveats and figure notes go into the speaker notes.
+3. **Figures:** white-on-black (match the template), heavily simplified so they are easy to
+   understand, but every quantity stays accurate. Vector PDF.
+4. **Figures are pipeline outputs** (e.g. Snakemake rules), registered as artifacts in vector form.
+   The slides may be built outside the pipeline, but must reference figures programmatically and
+   deterministically (spec + content-addressed staging + manifest with sha256), so the deck can be
+   regenerated reliably when figures change. No number on a slide is typed by hand: quote pipeline
+   outputs (facts/scale tables) through format fields.
+5. **Detached labels:** a figure with labels is made in two variants by one plotting script,
+   `labeled` and `unlabeled` (a pipeline wildcard), plus `<name>.labels.tsv`. The slide uses the
+   unlabeled PDF and sets each label as a Keynote text box at the same spot, colour and size
+   (`scripts/kn_figlabels.py` on the matplotlib side, `build` on the deck side). Labels are
+   text boxes, never separate PDFs or images.
+6. **Templates:** use slides from the user's own Keynote decks in `~/thermofiles/teaching` (theme,
+   fonts, numbering), not a generic theme.
+7. **Structure:** state the scale of the analysis (e.g. conditions, organisms, papers) somewhere on
+   the main slides; add a **back-deck** after a divider for Q&A figures.
+8. **One switch per setting:** any design choice that affects many figures or slides (palette,
+   axis order, log/linear axes, font) is a single config value, never repeated per figure.
+9. **Review:** for a new deck, have independent reviewer agents (including a "robo-Tufte"
+   data-ink/clarity critic) critique figures and slides; run two feedback cycles, each picking
+   favourites among variants, before presenting. Then render, look at every slide, and report.
 
-- Conda env `keynote` (python 3.12): `keynote-parser` 1.14.5.0 and `python-pptx`,
-  both from pip (keynote-parser is not on conda-forge). If missing:
-  `manage_environments(create, name="keynote", python_version="3.12", packages=["pip"])`,
-  then `manage_packages(install, environment="keynote", packages=["keynote-parser","python-pptx"], use_pip=True)`.
-- `skill("keynote-files")` loads helpers into any python kernel; they shell out to
-  `KN_BIN` (the keynote env), so they work from the default `python` env too.
+## Tools (`kk(tool, args)`)
 
-## Helpers (kernel.py)
+| tool | args | does |
+|---|---|---|
+| `status` | | env, paths, render-service health |
+| `index` | `deck, geometry?` | ordered slides: `n`, internal `file`, `skipped`, `builds`, `body`, `notes`; geometry adds `shapes` (type, x, y, w, h in points) and `slide_size`. Fast, no YAML. |
+| `find` | `deck, pattern, notes?, regex?` | `[[slide_n, text]]` |
+| `replace` | `src, dst?, pairs: [[find, repl]], regex?` | deck-wide literal replace; `report` empty = no match. Cannot change a storage's line count (use `slide_text`). |
+| `slide_text` | `src, dst?, edits` | per-slide text/geometry/style edits (below) |
+| `text_styles` | `src, dst?, spec` | add paragraph-style variations (font, size, colour, bold) -> `style_ids` |
+| `slide_ops` | `src, dst?, delete?, order?` | delete/reorder slides (file level, seconds, builds kept) |
+| `duplicate_slides` | `src, dst?, spec: "3x2"` | duplicate via Keynote; copies APPENDED at the end |
+| `add_text` / `add_image` / `add_line` | `src, dst?, slide, ...` | one new text box / image (PNG/JPEG/PDF, PDF stays vector) / line (Keynote) |
+| `deck_ops` | `src, dst?, ops` | several Keynote ops in ONE pass: `dupslide{slide,count}`, `text{slide,x,y,width,text}`, `image{slide,x,y,width,height,path}`, `line{slide,x1,y1,x2,y2}`, `delitem{slide,index}`; floats rounded |
+| `merge_slides` | `src, dst?, from_deck, slides` | copy slides from a deck with the same theme lineage (file level) |
+| `render` | `deck, fmt?, stages?, to_workspace?, contact_sheet?` | export via the service -> `outputs`, `shown_slides` |
+| `stage_map` | `deck, n_images` | after a stages render: images per slide |
+| `contact_sheet` | `images, out_path, cols?` | labelled overview grid |
+| `offslide` | `deck, slides?` | shapes crossing the slide edge |
+| `pdf_png` | `pdf, out_png, dpi?` | rasterise a figure PDF to look at it |
+| `build` | `spec, output?, manifest?, render?, to_workspace?` | build a deck from a YAML spec (below) |
+| `to_workspace` | `paths, dest_dir` | copy files into the workspace |
+| `new_copy_path` | `src, suffix?` | a fresh path in `_keynote_work/` |
+| `job_wait`, `jobs` | | job control (`kk` handles it) |
 
-| call | does |
-|---|---|
-| `kn_index(deck, geometry=False)` | ordered slides: `n`, internal `file`, `skipped`, `builds` (build-event count), `body` text, `notes`; with `geometry=True` also `shapes` (type, x, y, w, h in slide points). Decodes binary `.iwa` only: fast on GB decks, no YAML. |
-| `kn_find(deck, pattern, notes=False, regex=False)` | `[(slide_n, text)]` matches |
-| `kn_new_copy_path(src, suffix)` | fresh timestamped path in `KN_WORK_DIR` |
-| `kn_replace(src, dst, [(find, repl), ...], regex=False)` | batch text replace into NEW file `dst`; returns keynote-parser's "Replaced ..." lines (empty means nothing matched) |
-| `kn_render(deck, fmt="png"\|"jpeg"\|"pdf", timeout=900, stages=False)` | Keynote export via the queue; returns `[.../slide-001.png, ...]` or `[<job>.pdf]` |
-| `kn_stage_map(deck, n_images=None)` | with `stages=True`, maps images to slides: `[{slide, builds, first, last}]`, `last` = fully built; REFUSES when build counts are unknown |
-| `kn_slide_ops(src, dst, delete=[...], order=[...])` | delete and/or reorder slides into a NEW deck (file-level, ~6 s on a 158 MB deck, no Keynote) |
-| `kn_duplicate_slides(src, dst, "3x2")` | duplicate slides via Keynote itself; copies are APPENDED at the end |
-| `kn_add_text(src, dst, slide, text, x, y, width)` | add a NEW text box via Keynote (verified) |
-| `kn_add_image(src, dst, slide, path, x, y, width=0, height=0)` | add a NEW image from a file on disk via Keynote (verified; the bytes are EMBEDDED in the saved deck, not linked) |
-| `kn_merge_slides(src, dst, from_deck, [20, 21])` | copy slides from ANOTHER deck into a NEW deck at `dst` (file-level); returns per-slide object/media counts; requires a shared theme lineage |
-| `kn_contact_sheet(images, out_path, cols=4)` | labelled overview grid of many slides |
-| `kn_offslide(index, n, margin=2)` | shapes whose box crosses the slide edge (needs geometry) |
+Outside Open-Science (a plain Python or Claude Code), the same helpers are functions in
+`kernel.py` (`kn_index`, `kn_render`, ...): `exec(open(<skill>/kernel.py).read())`.
 
-## Workflow
+## Workflow: edit or review a deck
 
-1. **Locate**: `idx = kn_index(deck)`; map the user's words ("the roadmap slide",
-   "slide 12") to slide numbers with `kn_find` / `idx["slides"]`.
-2. **Baseline render** (before editing, when layout matters): `before = kn_render(deck)`.
-3. **Edit** into a new file: `dst = kn_new_copy_path(deck, "edit")`, then
-   `kn_replace(deck, dst, pairs)`. Check the report: one line per changed text
-   storage. Then `kn_find(dst, new_text)` to confirm.
-4. **Render and inspect**: `after = kn_render(dst)`. A default render gives ONE image
-   per slide and it is that slide's FINAL build stage (verified byte-identical to the
-   last stage image), which is what layout review wants. Use `stages=True` only to see
-   intermediate stages; then `kn_stage_map` says which images belong to which slide.
-   Look at every slide you changed with `host.view_image(path)` (crop to zoom); use
-   `kn_contact_sheet` for a whole-deck pass. Compare against `before`. Check for:
-   text overflow or clipping, text auto-shrunk too small, wrapped titles pushing
-   into other objects, overlaps between text and images, anything past the slide edge.
-   Keynote's own layout can clip text the file contains in full (seen on a real title
-   slide: stored "Combing Transcriptomes / FOR SECRETS OF DEEP-SEA SURVIVAL", rendered
-   "Combing" -- confirmed by the user as how Keynote really draws it), so report what
-   the RENDER shows, not what `kn_index` reports.
-5. **Fix and repeat** from step 3 (always from the last good file, into a new path)
-   until clean. Report the final path and which slides changed.
+1. **Locate:** `idx = await kk('index', {deck})`; map the user's words to slide numbers with `find`.
+2. **Baseline render** when layout matters: `before = await kk('render', {deck, to_workspace: WS + '/keynote_renders'})`.
+3. **Edit into a new file:** `replace` / `slide_text` / `deck_ops` (each returns `dst`); check the
+   report, then `find` on `dst`.
+4. **Render and look** at every changed slide: overflow or clipping, auto-shrunk text, wrapped
+   titles running into objects, text/image overlaps, anything past the slide edge. A default render
+   gives one image per slide, its FINAL build state. Report what the RENDER shows: Keynote can clip
+   text the file holds in full.
+5. **Fix and repeat** from the last good file into a new path. Report final path and changed slides.
 
-## How replace works (gotchas)
+## Workflow: build a deck from pipeline figures (`build`)
 
-- keynote-parser feeds `find` and `replace` to `re.sub`. `kn_replace` escapes
-  both (literal by default); pass `regex=True` only when you mean a regex.
-- Matching is per text storage (one text box / placeholder / notes body). A
-  `find` spanning two boxes never matches. Multiline text is fine
-  (keynote-parser fixes paragraph-style bookkeeping).
-- It touches speaker notes too, if the text appears there.
-- Longer replacement text does NOT resize boxes: Keynote reflows on open, and
-  that is exactly what rendering catches.
+Spec-driven, deterministic. A project keeps `deck/deck.yaml`; figures come from the pipeline as
+`<figures>/labeled/<name>.pdf` and `<figures>/unlabeled/<name>.pdf` with `.labels.tsv` and
+`.notes.txt` (a flat `<figures>/<name>.pdf` works for figures without labels). The full spec
+format is in the docstring of `scripts/kn_build.py`; in short:
 
-## Structural edits: delete, reorder, duplicate
-
-**Delete and reorder — `kn_slide_ops`, file-level.** Slide order is one list of
-references (`KN.ShowArchive.slideTree.slides` in `Index/Document.iwa`). The helper
-rewrites only that list with keynote-parser's codec and copies every other zip member
-through byte-for-byte: no unpack, no YAML, no media rewriting. ~6 s on a 158 MB deck,
-Keynote not involved. Build animations and content are untouched (verified: a 65->5
-slide cut reordered to [5,4,1,2,3] kept build counts 1 and 3 on the right slides and
-rendered in the requested order). Deleted slides leave orphan archives behind, so the
-file does not shrink. Decks whose slideTree nests slides are refused rather than
-mangled.
-
-**Duplicate — `kn_duplicate_slides`, via Keynote.** Deep-copying a slide's protobuf
-graph (fresh ids for every shape, style and build) is the risky part, so Keynote's own
-`duplicate` command does it, through the same service queue as rendering. Verified:
-`"4x2"` on a 5-slide deck gave 7 slides whose copies render identically to the source
-and still animate (a stages render returned 17 images for 7 slides).
-
-Two consequences worth knowing:
-- Copies are **appended at the END**, not inserted after the source. Existing numbering
-  is unchanged; follow with `kn_slide_ops(order=...)` to place them.
-- Keynote's save **omits `buildEventCount`**, recording only `hasExplicitBuilds`. So on
-  any deck it wrote, `kn_index` reports `builds: None` (unknown, not zero) and
-  `kn_stage_map` refuses to map stages. Builds still work; just render without
-  `stages=True`, which gives final states anyway.
-
-**Template workflow** (duplicate a template slide, edit the copy, place it):
-```python
-dup = kn_duplicate_slides(deck, kn_new_copy_path(deck, "dup"), "3x1")   # copy -> last
-kn_replace(dup, (ed := kn_new_copy_path(deck, "text")), [("PLACEHOLDER", "real text")])
-kn_slide_ops(ed, (final := kn_new_copy_path(deck, "final")), order=[1, 2, 8, 3])
-kn_render(final)                                                        # then LOOK
+```yaml
+output: deck/talk.key                 # relative paths: against base_dir (default: repo root)
+manifest: deck/build_manifest.json
+figures: results/slides
+fields:
+  facts: {path: results/slides/facts.tsv, kind: keyvalue}         # {fields.facts.p_4d:.3f}
+  scale: {path: results/slides/scale.tsv, kind: rows, key: view}  # {fields.scale[four_d].organisms}
+labels: {font: Helvetica, italic_style: Italic}
+template_deck: Lectures/2026_lecture.key                        # under ~/thermofiles/teaching
+templates:
+  wide: {title: "<template slide title>", text: {title: "<...>", footer: "<...>", notes: "<...>"},
+         image_index: 5, figure_box: [60, 190, 1800, 780], geom: {footer: {x: 40, y: 945, w: 1200}}}
+slides:
+  - {template: wide, figure: limits, title: "One big title", notes: "... {notes}",
+     footer: "{fields.scale[per_factor].conditions:,} conditions",
+     boxes: [{text: "n = {fields.facts.n}", x: 1500, y: 900, width: 300, size: 28, color: "#ffffff"}],
+     lines: [{in: figure, x1: 0.20, y1: 0.30, x2: 0.25, y2: 0.40}]}
 ```
 
-**Raw `unpack` -> edit YAML -> `pack`** also works and does NOT corrupt text (an early
-claim to the contrary was disproved by a control render of the untouched original), but
-`kn_slide_ops` supersedes it for order changes: no media round-trip, no YAML. If you do
-use it, note `keynote_parser.file_utils.dump_yaml` returns BYTES -- write with
-`open(path, "wb")` to a temp file and `os.replace` it in, since `open(path, "w")`
-truncates the file before the TypeError fires and destroys it.
-
-Still unsupported: inserting a blank slide (duplicate a template instead), replacing
-images, editing tables or charts, package-style (directory) decks, and duplicating an
-individual item (text box or image) -- Keynote refuses to copy items even within one
-document ("Text items can not be copied" / "Images can not be copied", -1717), so
-`kn_duplicate_item` reports that failure rather than working around it. New decks from
-scratch: python-pptx in the `keynote` env (Keynote imports .pptx).
-
-## Adding content: text boxes and images
-
-Both verified end to end through the service on Keynote 12.2.1:
-
-```python
-kn_add_text(deck, out, slide=5, text="New label", x=120, y=80, width=600)
-kn_add_image(deck, out2, slide=5, path="/abs/photo.png", x=1180, y=620, width=620)
+```js
+const rep = await kk('build', {spec: '/Users/.../<project>/deck/deck.yaml', to_workspace: WS + '/keynote_renders'});
+// writes the spec's output + manifest; a test build that leaves the repo alone:
+await kk('build', {spec, output: '/abs/scratch/test.key', manifest: '/abs/scratch/test_manifest.json'});
 ```
 
-`make new image with properties {file:POSIX file p, position:{x, y}}` -- width/height are
-set AFTER creation (0 keeps the natural size), because the `file` property is read-only
-once the image exists. Keynote opens the path itself, so it must be a real path on the
-Mac that Keynote can read (anywhere under `~/thermofiles/teaching` works); write anything
-generated in the sandbox there first. The file's bytes are embedded in the saved deck:
-verified by finding a `datas` entry with the source file's exact sha1 digest and a
-`Data/` member byte-identical to it, so merged and edited decks stay self-contained.
+It cuts the templates from the user's deck, duplicates them, places each figure fitted into the
+template's `figure_box` (unlabeled variant + one text box per label when labels are detached),
+adds `boxes` and `lines`, styles label text in the figure's font/colour/size (italic spans kept),
+fills template boxes and speaker notes (boxes a slide does not use move off-slide to x = -3000,
+still editable), orders slides, renders, writes a contact sheet and the manifest. Box `y` is the
+box's vertical centre (auto-height text boxes store their centre).
 
-NOT possible: replacing an image in place (delete it and make a new one in the same
-frame), and duplicating an existing item at all (-1717, see above).
+On the plotting side, `scripts/kn_figlabels.py` provides `detachable(text, key)` and
+`save(fig, out, notes, labels="labeled"|"unlabeled")`: copy it into the pipeline's scripts.
 
-Do not confuse this with PICTURE IMPORT, which was REMOVED (see the merge section):
-adding an image file to an existing slide (`make new image`) works; turning image files
-into NEW slides (`make image slides`) crashes Keynote 12.2.1. Different commands,
-different outcomes.
+## Per-slide edits: `slide_text`
 
-## Per-slide text and geometry: `scripts/kn_slide_text.py`
-
-keynote-parser's `replace` is deck-wide, so it cannot give two copies of one template
-slide different text. This script edits only the slide archives you name, and remaps every
-run-length text table (`tableParaStyle`, `tableCharStyle`, `tableLanguage`,
-`tableParaStarts`, ...) through each replacement span in UTF-16 units, so inline styling --
-italic species names, coloured words -- survives and the paragraph count may change.
-
-Invoke it directly (there is no kernel wrapper yet):
-
-```bash
-$KN_BIN/python scripts/kn_slide_text.py SRC.key DST.key EDITS.json
-```
-
-`EDITS.json` is a list of edit objects, each naming a `file` like `Index/Slide-123.iwa`
-(the `file` field `kn_index` reports):
+`edits` is a list; `file` is the slide's internal file (`index`'s `file`, e.g. `Index/Slide-123.iwa`):
 
 | edit | effect |
 |---|---|
-| `{"file":…, "find":"old", "replace":"new", "expect":1}` | literal replace within that slide only; `expect` asserts the occurrence count |
-| `{"file":…, "settext":"<text to match>", "text":"new", "para_style":…, "char_runs":…}` | replace a whole storage's contents, optionally restyling |
-| `{"file":…, "setlist":"<text to match>", "list_style":<id>}` | swap a storage's `tableListStyle` (used to kill stray list numbering) |
-| `{"file":…, "geom":"<archive id>"\|"match", "match":…, "x":…, "y":…, "w":…, "h":…, "flags":…}` | set a drawable's position/size in points |
-| `{"file":…, "zback":<id>}` | send a drawable to the back of the slide's z-order |
-| `{"file":…, "declare":[<style ids>]}` | add style objects to the slide component's `externalReferences` |
+| `{"file":…, "find":"old", "replace":"new", "expect":1}` | literal replace in that slide only; inline styling survives |
+| `{"file":…, "settext":"<match>", "text":"new", "para_style":id, "char_runs":[[s,e,id]]}` | replace a whole storage, optionally restyle |
+| `{"file":…, "setlist":"<match>", "list_style":id}` | swap list style (kill stray numbering) |
+| `{"file":…, "geom":"<id>"\|"match", "match":"<text>", "x":…, "y":…, "w":…, "h":…}` | move/resize; `w`/`h` also resize the text box's outline, so it wraps at the new width |
+| `{"file":…, "zback":<id>}` | send to back |
+| `{"file":…, "declare":[style ids]}` | declare styles on the slide (required before restyling) |
 
-Three traps it exists to handle, all found the hard way while building a lecture deck:
+Traps: restyling to a style the slide does not reference CRASHES Keynote on open (-609): `declare`
+first, character styles included. An auto-height box (`h=0`) stores `y` as its vertical CENTRE.
+`tableParaStyle` needs one entry per paragraph (the script maintains it). Matching works on decks
+from any Keynote version (`ownedStorage` and older `deprecatedStorage`).
 
-1. **Restyling text to a style the slide does not already reference CRASHES Keynote**
-   (-609 on open). When Keynote duplicates a slide and its text boxes are later deleted,
-   its save drops that component's now-unused style references. Use the `declare` edit to
-   add every style id the new text uses -- including character styles -- before restyling.
-2. **An auto-height text box (`h=0`) stores `y` as its vertical CENTRE**, not its top.
-   Setting a fixed `h` clips the text to the old path.
-3. **`tableParaStyle` needs exactly one entry per paragraph** or the text vanishes.
+## Gotchas worth knowing
 
-Status: proven in production deck-building (a 63-slide lecture deck), not regression-tested
-in the toolchain thread. Render after every run, as always.
-
-## Rendering and SKIPPED slides
-
-Keynote omits skipped slides from an export -- correctly, but it means **image k is the
-k-th NON-SKIPPED slide, not slide k**. A 188-slide deck with 9 skipped slides renders 179
-images. Map through `kn_index`'s `skipped` flags before pairing images with slide numbers:
-
-```python
-shown = [s["n"] for s in kn_index(deck)["slides"] if not s["skipped"]]
-image_of = dict(zip(shown, imgs))
-```
-
-`kn_stage_map` does NOT account for skipped slides; treat its output as unreliable on a
-deck that has any.
-
-## Cross-deck merge: `kn_merge_slides`
-
-Keynote itself cannot do this. `duplicate` refuses any cross-document copy ("Text items
-can not be copied", -1717) and a cross-document slide reference goes invalid mid-script
-(-609), so the merge happens at the file level: each merged slide's OWN objects
-(drawables, text storages, builds) are copied with fresh identifiers into a new
-component, and the styles they use are referenced where they already live in the target.
-That is the file-level equivalent of "keep source formatting".
-
-Verified end to end: slides 20-21 of a 65-slide deck merged into a 5-slide working copy
-gave 7 slides whose merged renders are **byte-identical** to the source deck's renders
-of those slides (md5 match, 0 of 2,073,600 pixels differing), builds preserved
-(`builds: 1` on both).
-
-**Three invariants govern the package.** They are not guesses -- each was isolated by
-building a deck that adds exactly one thing and rendering it:
-
-1. A slide component's `identifier` IS its root `KN.SlideArchive`'s object id (true for
-   all 65 components in the reference deck), and the Document component references each
-   slide component as a bare `{"componentIdentifier": ...}`.
-2. A slide component does NOT own the styles its shapes use: those live in the document
-   stylesheet component and are declared in the slide component's `externalReferences`
-   (~50 entries for a typical slide). Copying the stylesheet into a slide component
-   inverts that ownership.
-3. Every archive carries its own header, and `messageInfos[].type` governs payload
-   decoding -- a copied archive must keep its source header (remapped), never a template's.
-
-**The crash rule: media is deduplicated by digest.** Adding a `datas` entry whose
-`digest` duplicates one already in the deck makes Keynote **crash on open** (-609
-"Connection is invalid" at the `open` command, before any export). A lone duplicate-digest
-entry is enough; new components and copied archives are accepted happily. So
-`kn_merge_slides` matches source media by digest and REFERENCES bytes the target already
-holds, registering only genuinely new media (a unique-digest entry opens fine).
-The on-disk name is the `datas` entry's `fileName` (`<stem>-<id><ext>`), NOT
-`preferredFileName`, which is a display name and is not unique.
-
-**Requirement: a shared theme lineage.** Merged slides reference the target's existing
-style objects, so the decks must be derived from the same original or share a theme with
-the same style object ids. A foreign theme raises with the unresolvable style ids listed
-(verified against an unrelated 188-slide deck) rather than producing a deck that renders
-wrong. For genuinely foreign decks there is currently NO fallback. There was a picture-import
-helper; it has been REMOVED, because `make image slides` -- the command that turns image
-FILES into NEW SLIDES -- **crashes Keynote 12.2.1** (-609) for every image tried, large
-or small, including the very files `kn_add_image` places successfully in the same
-session. The crash is that command, so the helper, the service `imageslide` op and its
-AppleScript branch are all gone rather than left as a trap. Do not add them back without
-new evidence from a later Keynote.
-
-This says nothing about adding an image to an existing slide, which works (see "Adding
-content" above).
-
-A replacement fallback can be built from verified primitives -- duplicate a slide, delete
-its items, add the rendered PNG full-bleed -- but it is not written. The
-primitives for a replacement all work (duplicate a slide, delete its items, add the
-rendered PNG full-bleed) but that helper is not written.
-
-```python
-rep = kn_merge_slides(deck, (m := kn_new_copy_path(deck, "merged")), other_deck, [20, 21])
-kn_slide_ops(m, (final := kn_new_copy_path(deck, "final")), order=[1, 6, 7, 2, 3])
-kn_render(final)                                                        # then LOOK
-```
-
-Debugging note: `kn_merge.py` validates the file it wrote (reference integrity, media
-presence, undeclared cross-component references) because a bad reference costs a Keynote
-crash to discover. Interpret those counts as a DELTA against the untouched deck -- a
-healthy 65-slide deck already reports 28 unresolved references and ~1050 undeclared
-cross-component references.
-
-One library gotcha: `IWAFile.from_dict` consumes/mutates the dict passed to it, so reuse
-of a member dict for a second file needs `copy.deepcopy`. And `Index/Metadata.iwa` does
-NOT round-trip byte-identically (a no-op decode/encode grows it ~48 bytes); that is
-harmless -- a control deck rewritten this way renders fine.
+- **Replace:** keynote-parser feeds find/replace to `re.sub`; `replace` escapes both unless
+  `regex=True`. Matching is per text storage; it also hits speaker notes. Longer text does not
+  resize boxes. It refuses to change a storage's number of lines.
+- **Duplicate:** copies land at the END; reorder with `slide_ops` `order`. Keynote's save drops
+  `buildEventCount`, so on Keynote-written decks `builds` is None and `stage_map` refuses (render
+  without stages: final states).
+- **Items:** Keynote 12.2.1 refuses to copy items (-1717); replacing an image = `delitem` + `image` in
+  the same frame. `make image slides` crashes Keynote (removed; do not add back). Inserting a blank
+  slide: duplicate a template instead.
+- **Lines:** AppleScript cannot set a line's colour, width or arrowheads: lines get the theme's
+  default line style; the user restyles in Keynote if needed.
+- **Skipped slides** are omitted from exports: image k is the k-th NON-skipped slide; `render`
+  returns `shown_slides` for that mapping.
+- **Merge** needs a shared theme lineage (styles referenced by id); media dedup by digest is
+  load-bearing (a duplicate-digest `datas` entry crashes Keynote on open). Validator counts are a
+  DELTA against the untouched deck.
+- **keynote-parser:** `IWAFile.from_dict` mutates its input (deepcopy to reuse); `dump_yaml` returns
+  bytes (write to a temp file, then `os.replace`).
 
 ## Rendering service (keynote-render)
 
-Installed by the user from `teaching/_keynote_render/setup/install.sh`, which copies the
-handler outside the writable folder. LaunchAgent `local.keynote-render` watches
-`teaching/_keynote_render/requests/` (WatchPaths + RunAtLoad). For each JSON request it
-validates the input, copies the deck into ONE reused staging folder, clears the copy's
-xattrs, has Keynote open and export it, moves the images to
-`<ROOT>/renders/<job>/slide-NNN.png`, and writes `status/<job>.json` + `render.log`.
+LaunchAgent `local.keynote-render` (python: keynote-kit env) watches
+`teaching/_keynote_render/requests/`. Per request it validates paths (under `~/thermofiles`, outputs
+not in protected folders), clones the deck into ONE reused folder in Keynote's container, clears
+xattrs, runs Keynote via AppleScript, moves results to `renders/<job>/slide-NNN.png` (or the edited
+deck to its output path) and writes `status/<job>.json` + `render.log`.
 
-Hard-won constraints -- change these only with evidence:
+Constraints, each found the hard way:
+- Staging must be inside `~/Library/Containers/com.apple.iWork.Keynote/Data/Documents/keynote-render`;
+  staging elsewhere was refused by Keynote.
+- The interpreter must not be Apple's `/usr/bin/python3` (denied access to the thermofiles volume
+  under launchd).
+- macOS may ask the user to allow the interpreter (file access, Keynote's container, controlling
+  Keynote). Until they click Allow, requests sit unclaimed: `render` fails with "not picked up
+  after 60 s". Ask the user to look for a python3.12 prompt.
+- Progress: `status/<job>.json` carries `n_done`; `OPEN_GRACE_S` 900 s for the open, `STALL_S` 180 s
+  between images. A run of fast identical failures usually means a Keynote dialog is waiting on the
+  user's screen: ask them to dismiss it and quit Keynote before retrying.
 
-- **Stage inside Keynote's own container**
-  (`~/Library/Containers/com.apple.iWork.Keynote/Data/Documents/keynote-render`).
-  Handler runs staging to the thermofiles volume or to `~/keynote-render-stage` were
-  refused with "can't be opened right now / Operation not permitted", through every
-  combination of copy method, xattr state, launch context, settle delay and retries.
-  The first run staging into the container worked. The mechanism is unverified; treat
-  the location as load-bearing. Decks the user has opened by hand behave differently,
-  so hand probes are NOT a valid comparison.
-- **The interpreter must not be an Apple platform binary.** `/usr/bin/python3` under
-  launchd is denied access to the thermofiles volume; the plist runs the `keynote` env's
-  python3.12 and `install.sh` checks it exists.
-- **Cross-volume moves**: outputs move from the container (boot volume) to
-  `teaching/` (its own APFS volume), so `os.replace` raises EXDEV; the handler
-  copy-then-deletes.
-- **macOS prompts once per render** to let the interpreter write into Keynote's
-  container, and the grant does not persist (unsigned binary). The user can add the
-  interpreter to Full Disk Access to make it stick -- their call, since that is a broad
-  grant on an interpreter the skill also shells out to.
-
-Progress and failure handling: `status/<job>.json` carries `n_done` while images land.
-`OPEN_GRACE_S` (900) covers the open phase, `STALL_S` (180) gaps between images; a
-blocked Keynote is reported as "probably showing a modal dialog" rather than hanging.
-A failed clone is kept until the next job clears it -- deleting a clone Keynote still
-holds produces a modal dialog that then blocks EVERY later job, so a run of fast
-identical failures usually means a dialog is waiting on the user's screen, invisible
-to the agent. Ask the user to check behind other windows and quit Keynote before
-retrying. Exports are whole-deck (65 slides in ~28 s on this Mac) and Keynote names files after
-the destination folder (`export.001.png`), which the handler renames to slide-NNN.
-`stages=True` sets Keynote's `all stages` export option.
-
-`kn_render` touches the requests directory after writing a request, because WatchPaths
-was once observed to miss a new file ("not picked up after 60 s"). If that error still
-appears, the agent can retry; if it persists the LaunchAgent is not loaded.
+If the service is missing or broken, the user reinstalls it: `~/thermofiles/keynote-kit/service/install.sh`.

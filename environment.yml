@@ -1,0 +1,17 @@
+# keynote-kit: Python env for the Open-Science `keynote` skill and the keynote-render
+# LaunchAgent. Lives on thermofiles (never the internal SSD). Rebuild with:
+#   micromamba create -y -p ~/thermofiles/keynote-kit/env -f ~/thermofiles/keynote-kit/environment.yml
+name: keynote-kit
+channels: [conda-forge]
+dependencies:
+  - python=3.12
+  - pip
+  - poppler          # pdftoppm / pdftocairo: PDF -> PNG previews of figures
+  - pyyaml
+  - pillow=12.3
+  - lxml=6.1
+  - pip:
+      - keynote-parser==1.14.5.0   # not on conda-forge
+      - python-pptx==1.0.2
+      - protobuf==7.36.2
+      - python-snappy==0.7.3

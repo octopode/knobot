@@ -27,7 +27,7 @@ Read in this order; the first two need no help from the user.
 
 ## Finding a crash cause without a crash report
 
-Keynote's crash reports are not readable from the agent sandbox (`~/Library/Logs/
+Keynote's crash reports are not readable from the render service or connector (`~/Library/Logs/
 DiagnosticReports` does not exist for this user; `/Library/Logs/DiagnosticReports` is
 permission-denied even for a Full-Disk-Access interpreter), so the loop is: the
 AppleScript error carries a CHARACTER OFFSET, and resolving it against the script says
