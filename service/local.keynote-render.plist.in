@@ -15,6 +15,7 @@
     <key>PYTHONDONTWRITEBYTECODE</key><string>1</string>
     <key>KR_ALLOWED_ROOT</key><string>@@DECK_ROOT@@</string>
     <key>KR_ROOT</key><string>@@KR_ROOT@@</string>
+    <key>KR_PROTECTED</key><string>@@KR_PROTECTED@@</string>
   </dict>
   <key>WatchPaths</key>
   <array><string>@@KR_ROOT@@/requests</string></array>

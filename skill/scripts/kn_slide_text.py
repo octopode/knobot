@@ -13,8 +13,14 @@ EDITS.json: list of
   {"file": "Index/Slide-123.iwa", "find": "old", "replace": "new", "expect": 1}
       literal find in that slide's text storages; `expect` = required number of
       occurrences across the slide (default: at least 1)
-  {"file": ..., "geom": "<archive id>", "x": .., "y": .., "w": .., "h": ..}
-      set a drawable's position/size (any of x,y,w,h; points)
+  {"file": ..., "geom": "<archive id>"|"match", "match": "<text>", "x": .., "y": .., "w": .., "h": ..}
+      set a drawable's position/size (any of x,y,w,h; points). w/h also resize the shape's
+      outline (bezier naturalSize), so a widened text box really wraps at the new width;
+      "keep_path": true skips that
+  {"file": ..., "settext": "<text to match>", "text": "new", "para_style": id, "char_runs": [[s,e,id]]}
+  {"file": ..., "setlist": "<text to match>", "list_style": id}
+  {"file": ..., "zback": "<archive id>"}
+  {"file": ..., "declare": [style ids]}
 Prints JSON report.
 """
 import json
@@ -133,19 +139,49 @@ def storages(d):
                     yield ob
 
 
-def find_geometry(d, ident):
+def find_geometry(d, ident, with_path=False):
+    """The geometry of drawable `ident` (and, with_path=True, its bezier path source or None:
+    the shape's own outline, which is what a text box's text wraps to)."""
     for ch in d["chunks"]:
         for ar in ch["archives"]:
             if str(ar["header"].get("identifier")) != str(ident):
                 continue
             ob = (ar.get("objects") or [None])[0]
-            node = ob
+            node, path = ob, None
             # walk super chain to the DrawableArchive holding geometry
             while isinstance(node, dict):
+                ps = node.get("pathsource")
+                if isinstance(ps, dict) and isinstance(ps.get("bezierPathSource"), dict):
+                    path = ps["bezierPathSource"]
                 if "geometry" in node:
-                    return node["geometry"]
+                    return (node["geometry"], path) if with_path else node["geometry"]
                 node = node.get("super")
-    return None
+    return (None, None) if with_path else None
+
+
+def resize_path(path, w=None, h=None):
+    """Keep a shape's outline in step with a new frame size. Keynote wraps a text box's text
+    to its bezier path's naturalSize, not to the geometry size, so changing only the geometry
+    leaves the text wrapping at the template width. Paths drawn in absolute points (corner at
+    the old naturalSize) are scaled with it; unit-square paths (0..100) are left alone, since
+    Keynote scales those to naturalSize itself. h=0 (auto-height box) keeps the height."""
+    ns = path.get("naturalSize") or {}
+    ow, oh = float(ns.get("width", 0)), float(ns.get("height", 0))
+    pts = [p for el in (path.get("path") or {}).get("elements", []) for p in el.get("points", [])]
+    mx = max((abs(float(p.get("x", 0))) for p in pts), default=0)
+    my = max((abs(float(p.get("y", 0))) for p in pts), default=0)
+    absolute = ow > 0 and abs(mx - ow) < 0.01 * max(ow, 1) and (oh == 0 or abs(my - oh) < 0.01 * max(oh, 1))
+    sx = (w / ow) if (w and ow) else 1.0
+    sy = (h / oh) if (h and oh) else 1.0
+    if absolute:
+        for p in pts:
+            p["x"] = float(p.get("x", 0)) * sx
+            p["y"] = float(p.get("y", 0)) * sy
+    if w:
+        ns["width"] = float(w)
+    if h:
+        ns["height"] = float(h)
+    path["naturalSize"] = ns
 
 
 def all_objs(d):
@@ -172,9 +208,12 @@ def shape_by_match(d, match):
     for i, ob in m.items():
         node = ob
         while isinstance(node, dict):
-            st = node.get("ownedStorage")
-            if isinstance(st, dict) and str(st.get("identifier")) == sid:
-                return i
+            # newer decks write ownedStorage; decks saved by older Keynote versions (2019)
+            # carry only deprecatedStorage
+            for key in ("ownedStorage", "deprecatedStorage"):
+                st = node.get(key)
+                if isinstance(st, dict) and str(st.get("identifier")) == sid:
+                    return i
             node = node.get("super")
     raise SystemExit("no shape owns storage matching %r" % match[:50])
 
@@ -283,7 +322,7 @@ def main():
                 if "geom" in e and e["geom"] == "match":
                     e["geom"] = shape_by_match(d, e["match"])
                 if "geom" in e:
-                    g = find_geometry(d, e["geom"])
+                    g, path = find_geometry(d, e["geom"], with_path=True)
                     if g is None:
                         raise SystemExit("no geometry for id %s in %s" % (e["geom"], fn))
                     if "x" in e or "y" in e:
@@ -294,6 +333,9 @@ def main():
                         g.setdefault("size", {})
                         if "w" in e: g["size"]["width"] = float(e["w"])
                         if "h" in e: g["size"]["height"] = float(e["h"])
+                        if path is not None and e.get("keep_path") is not True:
+                            resize_path(path, float(e["w"]) if "w" in e else None,
+                                        float(e["h"]) if "h" in e else None)
                     if "flags" in e: g["flags"] = int(e["flags"])
                     report.append({"file": fn, "geom": e["geom"], "now": g})
                     continue

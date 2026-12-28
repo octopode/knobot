@@ -7,14 +7,20 @@ import time
 import uuid
 import zipfile
 
+# Keynote helpers for the Open-Science `keynote` skill. Load in the python kernel with
+#   exec(open(os.path.expanduser("~/.open-science/skills/personal/keynote/kernel.py")).read())
 # Configuration defaults. Each is overridable by the environment variable of the same
-# name; kn_protected_dirs() takes a colon-separated list. Resolved by the accessors below
-# rather than at import, because a published skill's kernel may only assign literal
-# constants at module level. Defaults assume the layout in docs/SETUP.md: a deck root
-# holding _keynote_work (agent scratch), _keynote_render (the service queue) and
-# pastslides (originals, never written to).
+# name; kn_protected_dirs() takes a colon-separated list. Layout:
+#   ~/thermofiles/keynote-kit/env        python with keynote-parser (KN_BIN)
+#   ~/thermofiles/keynote-kit/service    render service source (install.sh)
+#   ~/thermofiles/teaching               deck root: _keynote_work (agent scratch),
+#                                        _keynote_render (service queue), pastslides
+#   ~/thermofiles                        the service reads/writes decks anywhere under here
 KN_DEFAULT_DECK_ROOT = "~/thermofiles/teaching"
-KN_DEFAULT_BIN = "~/.claude-science/conda/envs/keynote/bin"
+KN_DEFAULT_ALLOWED_ROOT = "~/thermofiles"
+KN_DEFAULT_BIN = "~/thermofiles/keynote-kit/env/bin"
+KN_DEFAULT_SKILL_DIR = "~/.open-science/skills/personal/keynote"
+KN_DEFAULT_PROTECTED = "~/thermofiles/teaching/pastslides:~/thermofiles/0-claudesci"
 
 
 def kn_deck_root():
@@ -24,6 +30,11 @@ def kn_deck_root():
 def kn_bin():
     """Directory of the python that has keynote-parser installed."""
     return os.path.expanduser(os.environ.get("KN_BIN") or KN_DEFAULT_BIN)
+
+
+def kn_allowed_root():
+    """The only tree the render service reads decks/images from and writes decks to."""
+    return os.path.expanduser(os.environ.get("KN_ALLOWED_ROOT") or KN_DEFAULT_ALLOWED_ROOT)
 
 
 def kn_work_dir():
@@ -38,21 +49,53 @@ def kn_render_root():
 
 def kn_protected_dirs():
     """Folders of originals that must never be written to."""
-    raw = os.environ.get("KN_PROTECTED_DIRS") or os.path.join(kn_deck_root(), "pastslides")
+    raw = os.environ.get("KN_PROTECTED_DIRS") or KN_DEFAULT_PROTECTED
     return tuple(os.path.expanduser(p) for p in raw.split(":") if p)
 
 
 def kn_skill_dir():
-    """Where scripts/ lives. Normally the loaded skill's own directory; set KN_SKILL_DIR
-    (global or environment) to run this kernel from a checkout instead."""
+    """Where scripts/ lives: KN_SKILL_DIR (global or environment) if set, else this file's
+    directory when it is known, else the installed skill. (Under a bare exec() of the source
+    the code's filename is '<string>', so the installed location is the fallback.)"""
     override = globals().get("KN_SKILL_DIR") or os.environ.get("KN_SKILL_DIR")
     if override:
-        return os.path.realpath(override)
+        return os.path.realpath(os.path.expanduser(override))
     here = os.path.dirname(sys._getframe().f_code.co_filename)
-    if not here:
-        raise RuntimeError("keynote-files skill dir unavailable in this runtime; "
-                           "set KN_SKILL_DIR to the directory holding scripts/")
-    return here
+    if here and os.path.isdir(os.path.join(here, "scripts")):
+        return here
+    return os.path.expanduser(KN_DEFAULT_SKILL_DIR)
+
+
+def _kn_protected(path):
+    rp = os.path.realpath(path)
+    return any(rp.startswith(os.path.realpath(x) + os.sep) for x in kn_protected_dirs())
+
+
+def _kn_in_allowed(path):
+    rp, rr = os.path.realpath(path), os.path.realpath(kn_allowed_root())
+    return rp == rr or rp.startswith(rr + os.sep)
+
+
+def _kn_py(script, *args):
+    """Run one of the skill's scripts with the keynote-kit python; returns stdout."""
+    p = subprocess.run([os.path.join(kn_bin(), "python"),
+                        os.path.join(kn_skill_dir(), "scripts", script)] + [str(a) for a in args],
+                       capture_output=True, text=True,
+                       env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+    if p.returncode != 0:
+        raise RuntimeError("%s failed: %s" % (script, (p.stderr or p.stdout)[-2000:]))
+    return p.stdout
+
+
+def _kn_new_output(src, dst):
+    """Shared checks for every helper that writes a NEW deck."""
+    if os.path.realpath(src) == os.path.realpath(dst):
+        raise ValueError("dst must differ from src; originals are never edited in place")
+    if os.path.exists(dst):
+        raise FileExistsError("refusing to overwrite existing %s" % dst)
+    if _kn_protected(dst):
+        raise ValueError("refusing to write into a protected folder: %s" % dst)
+    os.makedirs(os.path.dirname(os.path.realpath(dst)), exist_ok=True)
 
 
 def kn_preflight(deck):
@@ -74,12 +117,8 @@ def kn_index(deck, geometry=False):
     """Ordered slide list: n, internal file, skipped, body text, speaker notes
     (+ shapes with x/y/w/h in slide points when geometry=True). Safe on any deck:
     decodes the binary .iwa members only, never YAML, never extracts media."""
-    script = os.path.join(kn_skill_dir(), "scripts", "kn_index.py")
-    args = [os.path.join(kn_bin(), "python"), script, deck] + (["--geometry"] if geometry else [])
-    p = subprocess.run(args, capture_output=True, text=True)
-    if p.returncode != 0:
-        raise RuntimeError("kn_index failed: %s" % p.stderr[-2000:])
-    return json.loads(p.stdout)
+    kn_preflight(deck)
+    return json.loads(_kn_py("kn_index.py", deck, *(["--geometry"] if geometry else [])))
 
 
 def kn_find(deck, pattern, notes=False, regex=False):
@@ -133,24 +172,27 @@ def kn_replace(src, dst, pairs, regex=False):
         raise RuntimeError("keynote-parser replace failed: %s" % (p.stderr or p.stdout)[-2000:])
     report = [ln for ln in p.stdout.splitlines() if ln.startswith("Replaced")]
     if not report:
-        print("WARNING: no text matched; %s is an unchanged copy" % dst)
+        sys.stderr.write("WARNING: no text matched; %s is an unchanged copy\n" % dst)
     return report
 
 
 def kn_render(deck, fmt="png", timeout=900, wait=True, poll=2.0, stages=False):
     """Ask Keynote (via the user's keynote-render LaunchAgent) to export deck.
-    deck must be under the teaching folder and NOT inside _keynote_render. The handler
+    deck must be under kn_allowed_root() (~/thermofiles) and NOT inside _keynote_render. The handler
     clones it first, so the deck itself is never opened. Returns the list of output
     paths (slide-001.png, ... or <job>.pdf).
 
-    stages=False (default) gives ONE image per slide -- which for a slide with a build
-    is its FIRST stage, i.e. before anything is revealed. Pass stages=True to export
+    stages=False (default) gives ONE image per slide: its FINAL build stage (verified
+    byte-identical to the last stage image), which is what layout review wants. Pass stages=True to export
     every build stage; the image count then exceeds the slide count and
     kn_stage_map(deck) tells you which images belong to which slide.
     Raises with the handler's error text."""
     req_dir = os.path.join(kn_render_root(), "requests")
     if not os.path.isdir(req_dir):
         raise RuntimeError("render queue missing (%s); is keynote-render installed?" % req_dir)
+    if not _kn_in_allowed(deck):
+        raise ValueError("the render service only reads decks under %s: %s"
+                         % (kn_allowed_root(), deck))
     job = "r%s-%s" % (time.strftime("%Y%m%d-%H%M%S"), uuid.uuid4().hex[:6])
     tmp = os.path.join(kn_render_root(), ".%s.tmp" % job)
     with open(tmp, "w") as fh:
@@ -233,21 +275,10 @@ def kn_slide_ops(src, dst, delete=None, order=None):
     Deleted slides' archives remain as orphans, so the file does not shrink.
     Returns the new slide count. Always RENDER the result before trusting it."""
     src_r, dst_r = os.path.realpath(src), os.path.realpath(dst)
-    if src_r == dst_r:
-        raise ValueError("dst must differ from src; originals are never edited in place")
-    if os.path.exists(dst):
-        raise FileExistsError("refusing to overwrite existing %s" % dst)
-    if any(dst_r.startswith(os.path.realpath(x) + os.sep) for x in kn_protected_dirs()):
-        raise ValueError("refusing to write into a protected folder: %s" % dst)
+    _kn_new_output(src_r, dst_r)
     kn_preflight(src)
-    os.makedirs(os.path.dirname(dst_r), exist_ok=True)
-    script = os.path.join(kn_skill_dir(), "scripts", "kn_slide_ops.py")
     spec = json.dumps({"delete": list(delete or []), "order": list(order or [])})
-    p = subprocess.run([os.path.join(kn_bin(), "python"), script, src_r, dst_r, spec],
-                       capture_output=True, text=True)
-    if p.returncode != 0:
-        raise RuntimeError("kn_slide_ops failed: %s" % (p.stderr or p.stdout)[-2000:])
-    res = json.loads(p.stdout)
+    res = json.loads(_kn_py("kn_slide_ops.py", src_r, dst_r, spec))
     got = kn_index(dst)["n_slides"]
     if got != res["n_slides"]:
         raise RuntimeError("wrote %d slides but the new deck reports %d" % (res["n_slides"], got))
@@ -267,11 +298,14 @@ def kn_deck_ops(src, dst, ops, timeout=1800, poll=2.0):
                       "path": "/abs/path.png"}                    0 = keep natural size
       {"op": "dupitem", "slide": 2, "index": 1, "to_slide": 5}    copy an item across
       {"op": "delitem", "slide": 2, "index": 3}
-      {"op": "copyslide", "deck": "/abs/other.key", "slide": 7}   from ANOTHER deck
+      {"op": "copyslide", "deck": "/abs/other.key", "slide": 7}   (Keynote refuses; see docs)
+      {"op": "line",  "slide": 1, "x1": 100, "y1": 200, "x2": 300, "y2": 250}
+                      a Keynote line in the theme's default line style (leader lines)
     Coordinates are slide points (kn_index(..., geometry=True) reports the same units;
-    the deck's canvas size is index["slide_size"]). Text may contain "\\n" for a line
-    break but no tabs. Images must live under the teaching folder; the handler copies
-    them into Keynote's container itself.
+    the deck's canvas size is index["slide_size"]); floats are rounded to integers here.
+    Text may contain "\\n" for a line break but no tabs. Images and source decks must
+    live under kn_allowed_root() (~/thermofiles); the handler copies them into Keynote's
+    container itself.
 
     The saved deck loses buildEventCount (Keynote writes only hasExplicitBuilds), so
     kn_stage_map will refuse on the result; builds themselves survive.
@@ -282,13 +316,23 @@ def kn_deck_ops(src, dst, ops, timeout=1800, poll=2.0):
     if not ops:
         raise ValueError("no operations given")
     src_r, dst_r = os.path.realpath(src), os.path.abspath(dst)
-    if src_r == dst_r:
-        raise ValueError("dst must differ from src; originals are never edited in place")
-    if os.path.exists(dst_r):
-        raise FileExistsError("refusing to overwrite existing %s" % dst_r)
-    if any(dst_r.startswith(os.path.realpath(x) + os.sep) for x in kn_protected_dirs()):
-        raise ValueError("refusing to write into a protected folder: %s" % dst_r)
+    _kn_new_output(src_r, dst_r)
+    for p_ in (src_r, dst_r):
+        if not _kn_in_allowed(p_):
+            raise ValueError("the render service only works under %s: %s" % (kn_allowed_root(), p_))
     kn_preflight(src)
+    norm = []
+    for o in ops:
+        o = dict(o)
+        for k, v in o.items():
+            if k in ("path", "deck"):
+                o[k] = os.path.realpath(os.path.expanduser(str(v)))
+                if not _kn_in_allowed(o[k]):
+                    raise ValueError("op %s: %s must be under %s" % (o.get("op"), o[k], kn_allowed_root()))
+            elif k not in ("op", "text") and isinstance(v, float):
+                o[k] = int(round(v))
+        norm.append(o)
+    ops = norm
     job = "d%s-%s" % (time.strftime("%Y%m%d-%H%M%S"), uuid.uuid4().hex[:6])
     tmp = os.path.join(kn_render_root(), ".%s.tmp" % job)
     with open(tmp, "w") as fh:
@@ -344,8 +388,8 @@ def kn_add_image(src, dst, slide, path, x, y, width=0, height=0, **kw):
 
 
 def kn_duplicate_item(src, dst, slide, index, to_slide, **kw):
-    """Copy one item (text box, image, shape...) onto another slide, appended there.
-    `index` is the item's 1-based position as Keynote lists it on that slide."""
+    """Copy one item onto another slide. NOTE: Keynote 12.2.1 refuses item copies
+    (-1717); this reports that failure. Kept so a later Keynote can be tested."""
     return kn_deck_ops(src, dst, [{"op": "dupitem", "slide": int(slide), "index": int(index),
                                    "to_slide": int(to_slide)}], **kw)
 
@@ -374,12 +418,7 @@ def kn_merge_slides(src, dst, from_deck, slides):
     Returns the merge report: per-slide object/reference/media counts and the validator's
     reference-integrity checks. Always RENDER the result before trusting it."""
     src_r, dst_r, from_r = (os.path.realpath(p) for p in (src, dst, from_deck))
-    if src_r == dst_r:
-        raise ValueError("dst must differ from src; originals are never edited in place")
-    if os.path.exists(dst):
-        raise FileExistsError("refusing to overwrite existing %s" % dst)
-    if any(dst_r.startswith(os.path.realpath(x) + os.sep) for x in kn_protected_dirs()):
-        raise ValueError("refusing to write into a protected folder: %s" % dst)
+    _kn_new_output(src_r, dst_r)
     kn_preflight(src)
     kn_preflight(from_deck)
     nums = [int(n) for n in slides]
@@ -390,13 +429,7 @@ def kn_merge_slides(src, dst, from_deck, slides):
     if bad:
         raise ValueError("slides %s outside %s (1-%d)" % (bad, os.path.basename(from_deck), n_from))
     before = kn_index(src)["n_slides"]
-    os.makedirs(os.path.dirname(dst_r), exist_ok=True)
-    script = os.path.join(kn_skill_dir(), "scripts", "kn_merge.py")
-    p = subprocess.run([os.path.join(kn_bin(), "python"), script, src_r, from_r, dst_r,
-                        json.dumps(nums)], capture_output=True, text=True)
-    if p.returncode != 0:
-        raise RuntimeError("kn_merge failed: %s" % (p.stderr or p.stdout)[-2000:])
-    res = json.loads(p.stdout)
+    res = json.loads(_kn_py("kn_merge.py", src_r, from_r, dst_r, json.dumps(nums)))
     if res.get("unresolved_styles"):
         raise RuntimeError("source styles absent from the target (the decks do not share "
                            "a theme lineage): %s" % json.dumps(res["unresolved_styles"]))
@@ -412,28 +445,11 @@ def kn_merge_slides(src, dst, from_deck, slides):
 
 
 def kn_contact_sheet(images, out_path, cols=4, thumb_w=480, start=1):
-    """Tile slide images into one labelled PNG for a whole-deck overview."""
-    from PIL import Image, ImageDraw
-    thumbs = []
-    for p in images:
-        im = Image.open(p).convert("RGB")
-        im.thumbnail((thumb_w, thumb_w * 4))
-        thumbs.append(im)
-    if not thumbs:
+    """Tile slide images into one labelled PNG for a whole-deck overview (runs in the
+    keynote-kit env, so the calling kernel needs no Pillow)."""
+    if not images:
         raise ValueError("no images")
-    tw, th = max(t.width for t in thumbs), max(t.height for t in thumbs)
-    pad, lab = 8, 22
-    rows = (len(thumbs) + cols - 1) // cols
-    sheet = Image.new("RGB", (cols * (tw + pad) + pad, rows * (th + lab + pad) + pad), "white")
-    dr = ImageDraw.Draw(sheet)
-    for i, t in enumerate(thumbs):
-        r, c = divmod(i, cols)
-        x, y = pad + c * (tw + pad), pad + r * (th + lab + pad)
-        dr.text((x, y), "slide %d" % (start + i), fill="black")
-        sheet.paste(t, (x, y + lab))
-        dr.rectangle([x - 1, y + lab - 1, x + t.width, y + lab + t.height], outline="gray")
-    sheet.save(out_path)
-    return out_path
+    return _kn_py("kn_contact_sheet.py", out_path, cols, thumb_w, start, *images).strip()
 
 
 def kn_offslide(index, slide_n, margin=2.0):
@@ -449,4 +465,94 @@ def kn_offslide(index, slide_n, margin=2.0):
         if (sh["x"] < -margin or sh["y"] < -margin or
                 sh["x"] + sh["w"] > W + margin or sh["y"] + sh["h"] > H + margin):
             out.append(sh)
+    return out
+
+
+def kn_add_line(src, dst, slide, x1, y1, x2, y2, **kw):
+    """Add one Keynote line (e.g. a leader line from a label to a mark) in the theme's
+    default line style; coordinates in slide points. Restyle by hand in Keynote if needed:
+    AppleScript cannot set a line's colour, width or arrowheads."""
+    return kn_deck_ops(src, dst, [{"op": "line", "slide": int(slide), "x1": x1, "y1": y1,
+                                   "x2": x2, "y2": y2}], **kw)
+
+
+def kn_slide_text(src, dst, edits):
+    """Per-slide text/geometry edits (scripts/kn_slide_text.py) into a NEW deck. `edits` is
+    the list documented there and in SKILL.md (find/replace, settext, setlist, geom, zback,
+    declare); `file` is the slide's internal file from kn_index. Returns the report."""
+    src_r, dst_r = os.path.realpath(src), os.path.realpath(dst)
+    _kn_new_output(src_r, dst_r)
+    kn_preflight(src)
+    spec = os.path.join(os.path.dirname(dst_r), ".kn_edits_%s.json" % uuid.uuid4().hex[:8])
+    with open(spec, "w") as fh:
+        json.dump(list(edits), fh)
+    try:
+        return json.loads(_kn_py("kn_slide_text.py", src_r, dst_r, spec))
+    finally:
+        os.remove(spec)
+
+
+def kn_text_styles(src, dst, spec):
+    """Add paragraph-style variations (font, size, colour, weight) to a deck's stylesheet,
+    writing a NEW deck (scripts/kn_text_styles.py). Returns {key: style id}; apply with
+    kn_slide_text's `declare` then `settext ... para_style=<id>`."""
+    src_r, dst_r = os.path.realpath(src), os.path.realpath(dst)
+    _kn_new_output(src_r, dst_r)
+    kn_preflight(src)
+    path = os.path.join(os.path.dirname(dst_r), ".kn_styles_%s.json" % uuid.uuid4().hex[:8])
+    with open(path, "w") as fh:
+        json.dump(list(spec), fh)
+    try:
+        return json.loads(_kn_py("kn_text_styles.py", src_r, dst_r, path))
+    finally:
+        os.remove(path)
+
+
+def kn_pdf_png(pdf, out_png, dpi=150, page=1):
+    """Rasterise one page of a (figure) PDF to PNG with poppler from the keynote-kit env,
+    for looking at vector figures before they go on a slide. Returns out_png."""
+    base = os.path.splitext(out_png)[0]
+    p = subprocess.run([os.path.join(kn_bin(), "pdftoppm"), "-png", "-r", str(int(dpi)),
+                        "-f", str(page), "-l", str(page), "-singlefile", pdf, base],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError("pdftoppm failed: %s" % p.stderr[-1000:])
+    return base + ".png"
+
+
+def kn_build(spec, output=None, manifest=None, render=True, cwd=None, timeout=7200):
+    """Build a deck from a YAML spec (scripts/kn_build.py; spec format in its docstring and
+    SKILL.md). Relative paths resolve against the spec's `base_dir` or `cwd` (default: the
+    spec file's directory's parent, i.e. the repository root for deck/deck.yaml).
+    output/manifest override the spec (use them for test builds). Returns the build report."""
+    spec = os.path.realpath(os.path.expanduser(spec))
+    args = [spec] + (["--output", output] if output else []) + \
+        (["--manifest", manifest] if manifest else []) + ([] if render else ["--no-render"])
+    p = subprocess.run([os.path.join(kn_bin(), "python"),
+                        os.path.join(kn_skill_dir(), "scripts", "kn_build.py")] + args,
+                       capture_output=True, text=True, timeout=timeout,
+                       cwd=cwd or os.path.dirname(os.path.dirname(spec)),
+                       env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
+                                KN_SKILL_DIR=kn_skill_dir()))
+    if p.returncode != 0:
+        raise RuntimeError("kn_build failed: %s" % (p.stderr or p.stdout)[-3000:])
+    return json.loads(p.stdout.strip().splitlines()[-1])
+
+
+def kn_to_workspace(paths, dest="keynote_renders"):
+    """Copy files (renders, contact sheets) into a folder under the CURRENT directory and
+    return the relative paths. Open-Science's host.viewImage({path}) and artifact tools take
+    paths relative to the execution workspace, while renders land in the render service's
+    folder; call this from the python kernel, then view in the JS REPL with the same
+    relative path."""
+    import shutil
+    if isinstance(paths, str):
+        paths = [paths]
+    os.makedirs(dest, exist_ok=True)
+    out = []
+    for p in paths:
+        parent = os.path.basename(os.path.dirname(p))
+        name = "%s_%s" % (parent, os.path.basename(p)) if parent.startswith(("r2", "d2")) else os.path.basename(p)
+        shutil.copy2(p, os.path.join(dest, name))
+        out.append(os.path.join(dest, name))
     return out

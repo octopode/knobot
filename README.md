@@ -1,96 +1,90 @@
 # knobot
 
-Edit Apple Keynote `.key` decks from [Claude Science](https://claude.ai) and let the
-agent **see** what it changed — by having Keynote itself render the slides to PNG.
+Edit, build and visually check Apple Keynote `.key` decks from an AI agent, and let the agent
+**see** what it changed by having Keynote itself render the slides to PNG. Packaged as an
+AIPOCH Open-Science skill (`keynote`) plus a local stdio connector
+(`keynote-kit`); the helpers also work from plain Python.
 
-Built and verified against **Keynote 12.2.1 on macOS 15.7.7**, 2026-10-16.
+Built and verified against **Keynote 12.2.1 on macOS 15.7.7** (2026-10, ported 2026-12; it began
+as a Claude Science skill, `keynote-files`).
 
-## Why this exists
+## How it works
 
-Claude Science's sandbox cannot send Apple Events, so it cannot drive Keynote. It also
-cannot reach a local MCP server: remote connectors require a public `https://` URL, and
-local (stdio) connectors run in a sandbox that refuses to launch binaries from a conda
-env and cannot connect to `127.0.0.1`. Every "control Keynote from the agent" approach
-fails for one of those reasons.
+- **Editing** (text, per-slide text and geometry, slide delete/reorder, cross-deck merges,
+  paragraph styles) happens on the FILE with [`keynote-parser`](https://github.com/psobot/keynote-parser):
+  no app involved, every edit into a NEW deck.
+- **Keynote work** (rendering, duplicating slides, adding text boxes, images and lines) goes
+  through a LaunchAgent: the agent drops a JSON request in a watched folder, the handler has
+  Keynote work on a clone inside Keynote's own container, and results land where the agent can
+  read them. Originals are never opened.
+- **Open-Science**: notebook kernels are sandboxed (remapped HOME, no access to the skill folder
+  or the deck tree without grants), so the helpers run in the `keynote-kit` MCP connector
+  (`skill/connector/kn_server.py`, stdlib-only, long calls as jobs) and agents call it from the
+  JS REPL: `await host.mcp('keynote-kit', 'render', {deck, to_workspace})`.
+- **Deck builds** (`skill/scripts/kn_build.py`): a YAML spec lays pipeline figures (vector PDF)
+  onto template slides cut from your own deck, with every label and explanatory text as an
+  editable Keynote text box (from an `unlabeled` figure variant plus a label table written by
+  `skill/scripts/kn_figlabels.py` on the matplotlib side), numbers pulled from pipeline tables,
+  a manifest of figure sha256s, render and contact sheet. Rerun after the figures change and
+  the deck follows.
 
-knobot works around all of it:
-
-- **Editing** (including cross-deck slide merges) happens on the FILE, inside the sandbox, with
-  [`keynote-parser`](https://github.com/psobot/keynote-parser) — no app involved.
-- **Rendering** happens outside the sandbox: the agent drops a JSON request in a watched
-  folder, a LaunchAgent on the Mac has Keynote export the slides, and the PNGs land where
-  the agent can read them.
-
-Net effect: an edit → render → inspect loop the agent can run unattended, so it catches
+Net effect: an edit/build -> render -> inspect loop the agent can run unattended, so it catches
 text overflow, clipped titles and object collisions instead of guessing.
 
 ## Layout
 
 ```
-skill/      the `keynote-files` Claude Science skill (SKILL.md, kernel.py, scripts/)
-            scripts/kn_slide_text.py does per-slide text/geometry edits
-service/    the macOS render service (LaunchAgent + queue handler + AppleScript exporter)
-docs/       project instructions, setup and troubleshooting
+skill/            the `keynote` skill: SKILL.md, kernel.py (helpers), scripts/, connector/kn_server.py
+service/          the macOS render service (LaunchAgent template, queue handler, AppleScripts)
+environment.yml   the Python env (keynote-parser, python-pptx, pillow, poppler, pyyaml)
+docs/             setup notes, troubleshooting, project instructions
 ```
 
 ## Install
 
-1. **Python env** (conda/mamba; needs 3.10+ — macOS's own `python3` is too old and is
-   also denied access to non-boot volumes under launchd):
+1. **Env** (anywhere; the defaults assume `~/thermofiles/keynote-kit/env`):
    ```bash
-   mamba create -n keynote -c conda-forge python=3.12 pip
-   mamba run -n keynote pip install keynote-parser python-pptx
+   micromamba create -y -p ~/thermofiles/keynote-kit/env -f environment.yml
    ```
-   In Claude Science use an env named `keynote`; `skill/kernel.py` finds it via `KN_BIN`
-   (override that variable to point elsewhere).
-2. **Render service** — no file editing needed; the paths are configuration with
-   defaults (see `docs/SETUP.md`). To use the defaults:
+   Apple's own `python3` will not do: it is too old and is denied access to non-boot volumes
+   under launchd.
+2. **Render service**:
    ```bash
-   mkdir -p ~/thermofiles/teaching/_keynote_render/setup
-   cp service/* ~/thermofiles/teaching/_keynote_render/setup/
-   bash ~/thermofiles/teaching/_keynote_render/setup/install.sh
+   cp -R service ~/thermofiles/keynote-kit/service && ~/thermofiles/keynote-kit/service/install.sh
    ```
-   To put your decks somewhere else, export the variables first:
-   ```bash
-   DECK_ROOT=~/Documents/decks KR_PYTHON=$(which python3.12) \
-     bash ~/path/to/setup/install.sh
-   ```
-   `install.sh` compile-checks both AppleScripts before installing anything, renders the
-   LaunchAgent from `local.keynote-render.plist.in`, and prints the resolved paths.
-   The installer copies the handler to `~/Library/Application Support/keynote-render/`,
-   OUTSIDE any agent-writable folder, so the agent can queue work but never change what
-   runs on the host.
-3. **Grant Full Disk Access** to the env's interpreter
-   (`.../envs/keynote/bin/python3.12`) in System Settings → Privacy & Security. Without
-   it macOS prompts on EVERY render (the grant does not persist for an unsigned binary).
-   This is a broad grant on an interpreter — see `docs/SETUP.md` for the trade-off.
-4. **Skill**: publish `skill/` as a Claude Science skill, and paste
-   `docs/project_instructions.md` into the project's instructions.
+   Defaults: decks/images/outputs anywhere under `DECK_ROOT=~/thermofiles`; never written:
+   `KR_PROTECTED=~/thermofiles/teaching/pastslides:...`; queue `KR_ROOT=~/thermofiles/teaching/_keynote_render`;
+   `KR_PYTHON=~/thermofiles/keynote-kit/env/bin/python3.12`. Export any of them to override.
+   `install.sh` compile-checks both AppleScripts, installs the handler to
+   `~/Library/Application Support/keynote-render/` (outside any agent-writable folder) and loads
+   the LaunchAgent. On the first job macOS asks to allow the interpreter: click Allow.
+3. **Skill**: copy `skill/` to `~/.open-science/skills/personal/keynote/` and register the
+   connector (`open-science connector add`): stdio, command = the env's `python3.12`, args =
+   `[".../keynote/connector/kn_server.py"]`. Add a line to the project's instructions telling
+   agents to load the `keynote` skill for slide work.
 
-## Use
+## Use (Open-Science JS REPL)
 
-```python
-skill("keynote-files")                       # loads the helpers
-
-idx = kn_index(deck)                         # ordered slides, text, notes, builds
-hits = kn_find(deck, "old wording")          # which slides mention it
-dst  = kn_new_copy_path(deck, "edit")        # never edit an original
-kn_replace(deck, dst, [("old wording", "new wording")])
-
-dup = kn_duplicate_slides(deck, out, "3x2")  # 2 copies of slide 3, appended at the end
-kn_slide_ops(dup, out2, delete=[9], order=[1, 6, 2])   # reorder / drop slides
-
-kn_merge_slides(out2, out3, other_deck, [20, 21])      # copy slides BETWEEN decks
-
-imgs = kn_render(out3)                       # one image per slide, FINAL build stage
-host.view_image(imgs[0])                     # look at it
+```js
+const kk = async (tool, args = {}) => { let r = await host.mcp('keynote-kit', tool, args);
+  while (r && r.status === 'running' && r.job_id)
+    r = await host.mcp('keynote-kit', 'job_wait', { job_id: r.job_id, timeout_seconds: 40 });
+  return r && r.job_id && r.status === 'done' ? r.result : r; };
+const idx = await kk('index', { deck });                                  // slides, text, notes, builds
+const { dst } = await kk('replace', { src: deck, pairs: [['old', 'new']] });  // never edits an original
+const r = await kk('render', { deck: dst, to_workspace: process.cwd() + '/renders' });
+await host.viewImage({ path: r.workspace_copies[0].replace(process.cwd() + '/', '') });  // look
 ```
+
+Plain Python: `exec(open("skill/kernel.py").read())`, then `kn_index`, `kn_replace`,
+`kn_render`, `kn_build`, ... (same names with a `kn_` prefix).
 
 ## Scope
 
-Works: reading structure/text/notes/geometry/builds, text find-and-replace, **slide
-delete, reorder, duplicate and cross-deck merge**, **adding text boxes and images from
-files on disk**, rendering to PNG/JPEG/PDF, build stages, contact sheets.
+Works: reading structure/text/notes/geometry/builds, text find-and-replace, per-slide text,
+geometry and paragraph styles, **slide delete, reorder, duplicate and cross-deck merge**,
+**adding text boxes, images (PNG/JPEG/PDF) and lines**, spec-driven deck builds, rendering to
+PNG/JPEG/PDF, build stages, contact sheets.
 
 An added image is embedded in the saved deck, not linked (verified by digest against the
 source file), so decks stay self-contained. Keynote omits skipped slides from exports, so

@@ -9,6 +9,7 @@
 --   image    <slide> <x> <y> <width> <height> <path>   new image from a file
 --   dupitem  <srcSlide> <index> <dstSlide>       copy one item onto another slide
 --   delitem  <slide> <index>                     delete one item
+--   line     <slide> <x1> <y1> <x2> <y2>         new line (theme's default line style)
 --   copyslide <srcDeckPath> <slide>              copy a slide IN from another deck
 --                                                (Keynote 12.2.1 REFUSES this; kept so
 --                                                 the failure is reported precisely)
@@ -78,6 +79,14 @@ on run argv
 						set dstS to (item 4 of f) as integer
 						if idx < 0 then set idx to (count of iWork items of slide srcS of theDoc)
 						duplicate iWork item idx of slide srcS of theDoc to end of slide dstS of theDoc
+
+					else if opName is "line" then
+						set sIdx to (item 2 of f) as integer
+						set p1 to {(item 3 of f) as integer, (item 4 of f) as integer}
+						set p2 to {(item 5 of f) as integer, (item 6 of f) as integer}
+						tell slide sIdx of theDoc
+							set newLine to make new line with properties {start point:p1, end point:p2}
+						end tell
 
 					else if opName is "delitem" then
 						set sIdx to (item 2 of f) as integer
